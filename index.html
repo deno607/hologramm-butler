@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="robots" content="noindex">
+<title>Hologramm-Butler – Test</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; color: #9fe8ff; overflow: hidden;
+  font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; -webkit-user-select: none; user-select: none; }
+canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+#status { position: absolute; left: 0; right: 0; bottom: 64px; text-align: center; font-size: 20px; padding: 0 16px; }
+#knoepfe { position: absolute; left: 0; right: 0; bottom: 12px; text-align: center; }
+button { background: #04222e; color: #9fe8ff; border: 1px solid #2b7f99; border-radius: 10px;
+  font-size: 16px; padding: 10px 16px; margin: 0 4px; }
+#bericht { position: absolute; left: 10px; top: 10px; right: 10px; margin: 0; font-size: 14px; line-height: 1.5;
+  white-space: pre-wrap; background: rgba(0,15,22,0.92); padding: 10px; border-radius: 10px;
+  font-family: Menlo, monospace; display: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="status">Tipp den Butler an</div>
+<pre id="bericht"></pre>
+<div id="knoepfe">
+  <button id="bSpiegel">Spiegeln</button>
+  <button id="bBericht">Testbericht</button>
+</div>
+<script>
+/* Bewusst ES5: muss in Safari auf iOS 12 laufen. */
+(function () {
+  var ANTWORT = 'Sehr wohl. Ich habe jedes Wort gehört. Leider fehlt mir noch der Verstand, um darauf zu antworten.';
+  var MAX_SEK = 8, STILLE_SEK = 1.3, SCHWELLE = 0.02;
+
+  var cv = document.getElementById('c'), g = cv.getContext('2d');
+  var elStatus = document.getElementById('status'), elBericht = document.getElementById('bericht');
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var ctx = null, zustand = 'ruhe', pegel = 0, spiegel = false, B = 0, H = 0;
+  var test = { mikro: '–', aufnahme: '–', wiedergabe: '–', stimme: '–', fps: '–' };
+
+  function status(t) { elStatus.textContent = t; }
+
+  function deutscheStimme() {
+    if (!window.speechSynthesis) { return null; }
+    var v = speechSynthesis.getVoices(), i;
+    for (i = 0; i < v.length; i++) { if (/^de/i.test(v[i].lang)) { return v[i]; } }
+    return null;
+  }
+
+  function bericht() {
+    var m = /OS (\d+[_\d]*) like Mac/.exec(navigator.userAgent), st = deutscheStimme();
+    elBericht.textContent =
+      'iOS:           ' + (m ? m[1].replace(/_/g, '.') : 'kein iPhone') + '\n' +
+      'HTTPS:         ' + (window.isSecureContext ? 'ok' : 'FEHLT') + '\n' +
+      'Mikrofon:      ' + test.mikro + '\n' +
+      'Aufnahme:      ' + test.aufnahme + '\n' +
+      'Wiedergabe:    ' + test.wiedergabe + '\n' +
+      'Stimme:        ' + test.stimme + (st ? ' (' + st.name + ')' : ' (keine deutsche gefunden)') + '\n' +
+      'Bilder/Sek.:   ' + test.fps;
+  }
+
+  /* ---------- Ablauf: zuhören -> abspielen -> sprechen ---------- */
+  function start() {
+    if (zustand !== 'ruhe') { return; }
+    if (!AC || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      test.mikro = 'FEHLER: nicht verfügbar'; status('Mikrofon hier nicht verfügbar'); bericht(); return;
+    }
+    zustand = 'warten';
+    /* iOS gibt Ton und Stimme nur nach einer Berührung frei. */
+    if (!ctx) { ctx = new AC(); }
+    if (ctx.resume) { ctx.resume(); }
+    if (window.speechSynthesis) {
+      var leer = new SpeechSynthesisUtterance(' ');
+      leer.volume = 0; speechSynthesis.speak(leer);
+    }
+    status('Mikrofon erlauben …');
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
+      test.mikro = 'ok'; aufnehmen(s);
+    })['catch'](function (e) {
+      test.mikro = 'FEHLER: ' + e.name; zustand = 'ruhe'; pegel = 0;
+      status('Kein Mikrofon: ' + e.name); bericht();
+    });
+  }
+
+  function aufnehmen(stream) {
+    var quelle = ctx.createMediaStreamSource(stream);
+    var proz = ctx.createScriptProcessor(4096, 1, 1);
+    var teile = [], laenge = 0, sek = 0, still = 0, gesprochen = false, fertig = false, wache;
+    zustand = 'hoeren'; status('Ich höre …');
+
+    function ende() {
+      if (fertig) { return; }
+      fertig = true; clearTimeout(wache);
+      proz.onaudioprocess = null; quelle.disconnect(); proz.disconnect();
+      var t = stream.getTracks(), i;
+      for (i = 0; i < t.length; i++) { t[i].stop(); }
+      pegel = 0;
+      if (!laenge) {
+        test.aufnahme = 'FEHLER: keine Daten'; zustand = 'ruhe';
+        status('Es kam kein Ton an'); bericht(); return;
+      }
+      test.aufnahme = (gesprochen ? 'ok, ' : 'nur Stille, ') + sek.toFixed(1) + ' s'; bericht();
+      /* kurze Pause: iOS schaltet erst dann wieder auf den lauten Lautsprecher */
+      setTimeout(function () { abspielen(teile, laenge); }, 400);
+    }
+
+    proz.onaudioprocess = function (e) {
+      var ein = e.inputBuffer.getChannelData(0), summe = 0, i, dauer = ein.length / ctx.sampleRate;
+      teile.push(new Float32Array(ein)); laenge += ein.length; sek += dauer;
+      for (i = 0; i < ein.length; i++) { summe += ein[i] * ein[i]; }
+      var rms = Math.sqrt(summe / ein.length);
+      pegel = Math.min(1, rms * 8);
+      if (rms > SCHWELLE) { gesprochen = true; still = 0; } else { still += dauer; }
+      if ((gesprochen && still > STILLE_SEK) || sek > MAX_SEK) { ende(); }
+    };
+    quelle.connect(proz); proz.connect(ctx.destination);
+    wache = setTimeout(ende, (MAX_SEK + 3) * 1000);
+  }
+
+  function abspielen(teile, laenge) {
+    zustand = 'abspielen'; status('Das habe ich gehört:');
+    var weiter = false, pos = 0, i, puffer, daten, q;
+    function dann(ok) {
+      if (weiter) { return; }
+      weiter = true; test.wiedergabe = ok; bericht(); sprechen();
+    }
+    try {
+      puffer = ctx.createBuffer(1, laenge, ctx.sampleRate);
+      daten = puffer.getChannelData(0);
+      for (i = 0; i < teile.length; i++) { daten.set(teile[i], pos); pos += teile[i].length; }
+      q = ctx.createBufferSource(); q.buffer = puffer; q.connect(ctx.destination);
+      q.onended = function () { dann('ok'); };
+      q.start(0);
+      setTimeout(function () { dann('FEHLER: hängt'); }, puffer.duration * 1000 + 3000);
+    } catch (e) { dann('FEHLER: ' + e.name); }
+  }
+
+  function sprechen() {
+    var fertig = false, begonnen = false, u, st;
+    function ende(t) {
+      if (fertig) { return; }
+      fertig = true; test.stimme = t; zustand = 'ruhe'; bericht();
+      status('Tipp den Butler an');
+    }
+    if (!window.speechSynthesis) { ende('FEHLER: fehlt'); return; }
+    status('');
+    u = new SpeechSynthesisUtterance(ANTWORT);
+    st = deutscheStimme(); if (st) { u.voice = st; }
+    u.lang = 'de-DE'; u.pitch = 0.8; u.rate = 0.95;
+    u.onstart = function () { begonnen = true; zustand = 'sprechen'; };
+    u.onend = function () { ende('ok'); };
+    u.onerror = function (e) { ende('FEHLER: ' + (e.error || 'unbekannt')); };
+    window._satz = u; /* sonst räumt Safari das Objekt weg und onend fehlt */
+    speechSynthesis.speak(u);
+    setTimeout(function () { if (!begonnen) { speechSynthesis.cancel(); ende('FEHLER: startet nicht'); } }, 5000);
+    setTimeout(function () { ende('FEHLER: kein Ende gemeldet'); }, 25000);
+  }
+
+  /* ---------- Figur ---------- */
+  function groesse() {
+    var d = Math.min(window.devicePixelRatio || 1, 2);
+    B = window.innerWidth; H = window.innerHeight;
+    cv.width = B * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+  }
+  function oval(x, y, rx, ry) {
+    g.save(); g.translate(x, y); g.scale(rx, ry); g.beginPath(); g.arc(0, 0, 1, 0, Math.PI * 2); g.restore();
+  }
+  function form(fuell) { g.fillStyle = fuell; g.fill(); g.stroke(); }
+
+  function butler(t) {
+    var atem = Math.sin(t * 1.6) * 2, hoert = zustand === 'hoeren', redet = zustand === 'sprechen';
+    var blinzelt = (t % 4.3) < 0.13, neig = hoert ? 0.1 : Math.sin(t * 0.7) * 0.03;
+    var mund = redet ? 2 + Math.abs(Math.sin(t * 11) * Math.sin(t * 4.7 + 1)) * 10 : 0;
+    var blick = hoert ? 0 : Math.sin(t * 0.5) * 4, i, s, braue = hoert ? -6 : 0;
+
+    g.strokeStyle = '#8fe9ff'; g.lineWidth = 2.5; g.lineJoin = 'round'; g.lineCap = 'round';
+
+    /* Körper: Frack, Hemd, Fliege */
+    g.beginPath(); g.moveTo(-85, 190); g.quadraticCurveTo(-88, 92 + atem, -30, 78 + atem);
+    g.lineTo(30, 78 + atem); g.quadraticCurveTo(88, 92 + atem, 85, 190); g.closePath(); form('#06384a');
+    g.beginPath(); g.moveTo(-24, 80 + atem); g.lineTo(0, 170); g.lineTo(24, 80 + atem); g.closePath(); form('#bdf3ff');
+    g.beginPath(); g.moveTo(0, 92 + atem); g.lineTo(-22, 80 + atem); g.lineTo(-22, 104 + atem);
+    g.lineTo(22, 80 + atem); g.lineTo(22, 104 + atem); g.closePath(); form('#0b6d8c');
+
+    g.save(); g.translate(0, atem); g.rotate(neig);
+    /* Ohren, Kopf */
+    oval(-57, 2, 10, 16); form('#0d5a73'); oval(57, 2, 10, 16); form('#0d5a73');
+    oval(0, 0, 56, 72); form('#0f6a86');
+    /* Haare */
+    g.beginPath(); g.moveTo(-54, -18); g.quadraticCurveTo(-58, -84, 4, -80); g.quadraticCurveTo(60, -76, 54, -18);
+    g.quadraticCurveTo(44, -50, -8, -50); g.quadraticCurveTo(-42, -50, -54, -18); g.closePath(); form('#c9f6ff');
+    /* Augen */
+    for (i = -1; i <= 1; i += 2) {
+      s = i * 23;
+      oval(s, -8, 11, blinzelt ? 1 : 10); form('#e6fbff');
+      if (!blinzelt) { oval(s + blick, -7, 4.5, 5.5); g.fillStyle = '#012029'; g.fill(); }
+      g.beginPath(); g.moveTo(s - 13, -27 + braue + (i < 0 ? 0 : -5)); g.lineTo(s + 13, -27 + braue + (i < 0 ? 0 : -3));
+      g.lineWidth = 5; g.stroke(); g.lineWidth = 2.5;
+    }
+    /* Monokel mit Kette */
+    oval(23, -8, 17, 17); g.stroke();
+    g.beginPath(); g.moveTo(39, -2); g.quadraticCurveTo(58, 40, 44, 78); g.lineWidth = 1.2; g.stroke(); g.lineWidth = 2.5;
+    /* Nase, Mund, Schnurrbart */
+    g.beginPath(); g.moveTo(-2, -2); g.quadraticCurveTo(-14, 20, 4, 19); g.stroke();
+    oval(0, 44, 13, 1 + mund); form('#012029');
+    g.beginPath(); g.moveTo(0, 27); g.quadraticCurveTo(-18, 22, -38, 34); g.quadraticCurveTo(-16, 42, 0, 34);
+    g.quadraticCurveTo(16, 42, 38, 34); g.quadraticCurveTo(18, 22, 0, 27); g.closePath(); form('#c9f6ff');
+    g.restore();
+  }
+
+  var bilder = 0, seit = 0;
+  function malen(ms) {
+    var t = ms / 1000, k = Math.min(B / 260, (H - 120) / 330), y, r;
+    g.fillStyle = '#000'; g.fillRect(0, 0, B, H);
+    g.save();
+    g.translate(B / 2, (H - 110) * 0.40);
+    g.scale(k, spiegel ? -k : k);
+    if (spiegel) { g.translate(0, -55); }
+    if (zustand === 'hoeren') {
+      r = 88 + pegel * 22; g.strokeStyle = 'rgba(120,230,255,0.6)'; g.lineWidth = 2 + pegel * 4;
+      g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke();
+    }
+    g.globalAlpha = 0.9 + Math.sin(t * 23) * 0.05;
+    butler(t);
+    g.globalAlpha = 1;
+    g.restore();
+    /* Hologramm-Zeilen und wandernder Streifen */
+    g.fillStyle = 'rgba(0,0,0,0.28)';
+    for (y = (t * 12) % 5; y < H; y += 5) { g.fillRect(0, y, B, 1.6); }
+    g.fillStyle = 'rgba(150,240,255,0.07)'; g.fillRect(0, (t * 90) % (H + 80) - 80, B, 50);
+
+    bilder++;
+    if (!seit) { seit = ms; }
+    if (ms - seit > 2000) { test.fps = Math.round(bilder * 1000 / (ms - seit)); bilder = 0; seit = ms; bericht(); }
+    requestAnimationFrame(malen);
+  }
+
+  cv.addEventListener('click', start, false);
+  document.getElementById('bSpiegel').addEventListener('click', function () { spiegel = !spiegel; }, false);
+  document.getElementById('bBericht').addEventListener('click', function () {
+    bericht(); elBericht.style.display = elBericht.style.display === 'block' ? 'none' : 'block';
+  }, false);
+  window.addEventListener('resize', groesse, false);
+  groesse(); bericht(); requestAnimationFrame(malen);
+})();
+</script>
+</body>
+</html>
